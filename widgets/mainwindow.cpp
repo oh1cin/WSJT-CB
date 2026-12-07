@@ -1457,7 +1457,9 @@ void MainWindow::on_the_minute ()
     }
 
   if (m_config.watchdog () && m_mode!="WSPR" && m_mode!="FST4W") {
-    if (m_idleMinutes < m_config.watchdog ()) ++m_idleMinutes;
+    if (ui->cbAutoCQ->isChecked () && CALLING == m_QSOProgress) {
+      m_idleMinutes = 0;    // Auto CQ: watchdog paused while calling CQ (as in WSJT-Z)
+    } else if (m_idleMinutes < m_config.watchdog ()) ++m_idleMinutes;
     update_watchdog_label ();
   } else {
     tx_watchdog (false);
@@ -1528,6 +1530,7 @@ void MainWindow::writeSettings()
   m_settings->setValue("ShowQSYMessages", ui->actionEnable_QSY_Popups->isChecked());
   m_settings->setValue("QSYMonitorDisplayed", m_qsymonitorWidget && m_qsymonitorWidget->isVisible ());
   m_settings->setValue("RespondCQ",ui->respondComboBox->currentIndex());
+  m_settings->setValue("AutoCallTries",ui->sbAutoCallTries->value());
   m_settings->setValue("HoundSort",ui->comboBoxHoundSort->currentIndex());
   m_settings->setValue("FoxNlist",ui->sbNlist->value());
   m_settings->setValue("FoxNslots",m_Nslots0);
@@ -1768,6 +1771,7 @@ void MainWindow::readSettings()
   bool displayQSYMonitor = m_settings->value("QSYMonitorDisplayed", false).toBool ();
   bool enableQSYpopups = m_settings->value("ShowQSYMessages", true).toBool ();
   ui->respondComboBox->setCurrentIndex(m_settings->value("RespondCQ",0).toInt());
+  ui->sbAutoCallTries->setValue(m_settings->value("AutoCallTries",3).toInt());
   ui->comboBoxHoundSort->setCurrentIndex(m_settings->value("HoundSort",3).toInt());
   ui->sbNlist->setValue(m_settings->value("FoxNlist",12).toInt());
   m_Nslots=m_settings->value("FoxNslots",3).toInt();
@@ -3890,6 +3894,10 @@ void MainWindow::on_autoButton_clicked (bool checked)
   }
   m_specOp=m_config.special_op_id();
   ui->pbBandHopping->setChecked(false); // disable band hopping when Tx is enabled
+  if (!checked && !m_autoInternalTxChange) {
+      // Enable Tx switched off by the operator: stop the automation too
+      auto_ops_stop_all (tr ("Auto CQ / Auto Call stopped"));
+  }
   if (checked) {
       m_auto = checked;
       QTimer::singleShot (3000, [=] {pounce = false;});  // ensure to select only CQ messages
@@ -3932,8 +3940,11 @@ void MainWindow::on_sbTxPercent_valueChanged (int n)
 
 void MainWindow::auto_tx_mode (bool state)
 {
+  bool const prev = m_autoInternalTxChange;
+  m_autoInternalTxChange = true;     // program change, not the operator
   ui->autoButton->setChecked (state);
   on_autoButton_clicked (state);
+  m_autoInternalTxChange = prev;
 }
 
 void MainWindow::keyPressEvent (QKeyEvent * e)
@@ -5821,6 +5832,12 @@ void MainWindow::decodeDone ()
     if(ui->cbWorkDupes->isChecked()) QTimer::singleShot (5000, [=] {band_activity_cleared();});
   }
   to_jt9(m_ihsym,-1,1);                //Tell jt9 we know it has finished
+  // WSJT-Z style Auto CQ / Auto Call: act only after the last decoding
+  // pass of the period (FT8 also runs early passes)
+  if(m_mode!="FT8" or dec_data.params.nzhsym==50
+     or (m_multithreadFT8 and m_hsymStop==dec_data.params.nzhsym)) {
+    auto_ops_decode_cycle_done ();
+  }
 
   m_startAnother=m_loopall;
   if(m_bNoMoreFiles) {
@@ -7030,6 +7047,9 @@ void MainWindow::readFromStdout()                             //readFromStdout
          if(bWorkedOnBand) activeWorked(deCall,m_currentBand);
         }
 
+        // WSJT-Z style Auto Call: remember the best CQ of this cycle
+        auto_ops_consider_cq (decodedtext0, filtered, ignored);
+
         // CQ: First
         if(((pounce && text.contains(" CQ ") && m_config.Wait_features_enabled())
               or (m_auto && m_bCallingCQ && text.contains(" " + m_config.my_callsign() + " "))) && !ignored
@@ -7570,7 +7590,7 @@ void MainWindow::auto_sequence (DecodedText const& message, unsigned start_toler
         && !message_words.at (2).contains (QRegularExpression {"(^(CQ|QRZ))|" + m_baseCall})
         && message_words.at (3).contains (Radio::base_callsign (ui->dxCallEntry->text ()))) {
       // auto stop to avoid accidental QRM
-      ui->stopTxButton->click (); // halt any transmission
+      halt_tx_internal (); // halt any transmission (keeps Auto Call running)
       LOG_INFO("STOPPED!");
     } else if (m_auto             // transmit allowed
                && ui->cbAutoSeq->isVisible () && ui->cbAutoSeq->isEnabled () && ui->cbAutoSeq->isChecked () // auto-sequencing allowed
@@ -7878,7 +7898,16 @@ void MainWindow::guiUpdate()
 
     if (m_config.watchdog() && m_mode!="WSPR" && m_mode!="FST4W"
         && m_idleMinutes >= m_config.watchdog ()) {
-      tx_watchdog (true);       // disable transmit
+      if (ui->cbAutoCQ->isChecked () && auto_ops_mode_ok ()) {
+        // Auto CQ (as in WSJT-Z): let the current transmission finish,
+        // then abandon the stalled QSO and return to CQ
+        if (!m_transmitting) {
+          auto_cq_back_to_cq (tr ("Watchdog: QSO with %1 abandoned, back to CQ")
+                              .arg (ui->dxCallEntry->text ().trimmed ()));
+        }
+      } else {
+        tx_watchdog (true);       // disable transmit
+      }
     }
 
     double fTR=float((ms%int(1000.0*m_TRperiod)))/int(1000.0*m_TRperiod);
@@ -8223,12 +8252,21 @@ void MainWindow::guiUpdate()
         if(m_config.repeat_Tx() && (m_mode=="MSK144" or m_mode=="Q65")) {
            stopWRTimer.start(int(20000.0*m_TRperiod));  // send RR73 up to 10 times
         } else {
-          auto_tx_mode (false);
-          if(b) {
+          if (b && ui->cbAutoCQ->isChecked ()) {
+            // Auto CQ: back to CQ after this transmission, Tx stays enabled
             m_ntx=6;
             ui->txrb6->setChecked(true);
             m_QSOProgress = CALLING;
+            m_bAutoReply = false;
+          } else {
+            auto_tx_mode (false);
+            if(b) {
+              m_ntx=6;
+              ui->txrb6->setChecked(true);
+              m_QSOProgress = CALLING;
+            }
           }
+          if (ui->cbAutoCall->isChecked ()) auto_call_qso_finished ();
         }
       }
     }
@@ -8290,6 +8328,8 @@ void MainWindow::guiUpdate()
 
   if (g_iptt == 1 && m_iptt0 == 0) {
     auto const& current_message = QString::fromLatin1 (msgsent);
+    // Auto Call: count the calls sent to the current station
+    if (ui->cbAutoCall->isChecked () && !m_autoCallTarget.isEmpty ()) ++m_autoCallTries;
     if(m_config.watchdog () && m_mode!="WSPR" && m_mode!="FST4W"
        && current_message != m_msgSent0) {
       tx_watchdog (false);  // in case we are auto sequencing
@@ -10717,6 +10757,7 @@ void MainWindow::on_genStdMsgsPushButton_clicked()          //genStdMsgs button
 
 void MainWindow::cease_auto_Tx_after_QSO ()
 {
+  if (ui->cbAutoCQ->isChecked ()) return;   // Auto CQ keeps Tx enabled between QSOs
   if (SpecOp::FOX != m_specOp
       && ui->cbAutoSeq->isVisible () && ui->cbAutoSeq->isEnabled () && ui->cbAutoSeq->isChecked ())
     {
@@ -10827,6 +10868,7 @@ void MainWindow::acceptQSO (QDateTime const& QSO_date_off, QString const& call, 
                             , QString const& satmode
                             , QString const& freqRx, QByteArray const& ADIF)
 {
+  if (!call.isEmpty ()) m_autoCallWorked.insert (Radio::base_callsign (call));
   QString date = QSO_date_on.toString("yyyyMMdd");
   m_lastloggedcall=call; //ft8md
   if (!m_logBook.add (call, grid, m_config.bands()->find(dial_freq), mode, ADIF))
@@ -12432,6 +12474,10 @@ void MainWindow::stopTuneATU()
 
 void MainWindow::on_stopTxButton_clicked()                    // Stop Tx
 {
+  if (!m_autoInternalTxChange) {
+    // Halt Tx by the operator: stop the automation too
+    auto_ops_stop_all (tr ("Auto CQ / Auto Call stopped"));
+  }
   ui->pbBandHopping->setChecked(false); // disable band hopping
   if (m_tune) stop_tuning ();
   if (m_auto and !m_tuneup) auto_tx_mode (false);
@@ -14011,6 +14057,11 @@ void MainWindow::tx_watchdog (bool triggered)
   m_tx_watchdog = triggered;
   if (triggered)
     {
+      // Auto Call (as in WSJT-Z): skip the station, the next one is
+      // called after the following decode cycle
+      if (ui->cbAutoCall->isChecked () && !m_autoCallTarget.isEmpty ()) {
+        auto_call_drop_target (true, tr ("Watchdog: %1 skipped").arg (m_autoCallTarget));
+      }
       m_bTxTime=false;
       if (m_tune) stop_tuning ();
       if (m_auto) auto_tx_mode (false);
@@ -14067,6 +14118,226 @@ void MainWindow::on_cbAutoSeq_toggled(bool b)
   ui->respondComboBox->setVisible((m_mode=="FT8" or m_mode=="FT4" or m_mode=="FST4"
       or m_mode=="Q65" or m_mode=="MSK144" or m_mode=="JT65" or m_mode=="JT9") and b);
   check_button_color();
+}
+
+// ---------------------------------------------------------------------------
+// WSJT-Z style automation for WSJT-CB: Auto CQ and Auto Call.
+//
+// Behaviour follows WSJT-Z (SQ9FVE):
+//  * Auto CQ: calls CQ with Tx6, Auto Seq answers callers, and after each
+//    completed QSO the program returns to CQ with Tx still enabled.  The Tx
+//    watchdog is paused while calling CQ.  If a QSO stalls and the watchdog
+//    expires, the current transmission is finished and the program returns
+//    to CQ.
+//  * Auto Call: after each decode cycle the strongest complete CB callsign
+//    calling CQ is called.  Stations that do not answer within the selected
+//    number of tries, or whose QSO runs into the watchdog, are skipped for
+//    the rest of the session.
+//  * Halt Tx or switching Enable Tx off by hand stops both modes.
+// ---------------------------------------------------------------------------
+
+bool MainWindow::auto_ops_mode_ok () const
+{
+  return (m_mode == "FT8" || m_mode == "FT4" || m_mode == "Q65")
+    && SpecOp::FOX != m_specOp && SpecOp::HOUND != m_specOp;
+}
+
+void MainWindow::halt_tx_internal ()
+{
+  bool const prev = m_autoInternalTxChange;
+  m_autoInternalTxChange = true;
+  ui->stopTxButton->click ();
+  m_autoInternalTxChange = prev;
+}
+
+void MainWindow::auto_ops_stop_all (QString const& reason)
+{
+  bool const was_active = ui->cbAutoCQ->isChecked () || ui->cbAutoCall->isChecked ();
+  if (ui->cbAutoCQ->isChecked ()) ui->cbAutoCQ->setChecked (false);
+  if (ui->cbAutoCall->isChecked ()) ui->cbAutoCall->setChecked (false);
+  m_autoCallTarget.clear ();
+  m_autoCallBestLine.clear ();
+  m_autoCallBestSnr = -99;
+  m_autoCallTries = 0;
+  if (was_active && !reason.isEmpty ()) showStatusMessage (reason);
+}
+
+void MainWindow::auto_cq_back_to_cq (QString const& reason)
+{
+  bool const prev = m_autoInternalTxChange;
+  m_autoInternalTxChange = true;
+  if (!reason.isEmpty () && !m_transmitting) clearDX ();   // forget the abandoned QSO
+  m_ntx = 6;
+  ui->txrb6->setChecked (true);
+  m_QSOProgress = CALLING;
+  m_bAutoReply = false;
+  tx_watchdog (false);
+  if (!m_auto) auto_tx_mode (true);
+  m_autoInternalTxChange = prev;
+  if (!reason.isEmpty ()) showStatusMessage (reason);
+}
+
+void MainWindow::on_cbAutoCQ_toggled (bool b)
+{
+  if (b) {
+    if (!auto_ops_mode_ok ()) {
+      ui->cbAutoCQ->setChecked (false);
+      showStatusMessage (tr ("Auto CQ needs FT8, FT4 or Q65 and no Fox/Hound mode"));
+      return;
+    }
+    if (ui->cbAutoCall->isChecked ()) ui->cbAutoCall->setChecked (false);
+    if (!ui->cbAutoSeq->isChecked ()) ui->cbAutoSeq->setChecked (true);
+    if (CALLING == m_QSOProgress) {
+      auto_cq_back_to_cq (QString {});
+    }
+    // If a QSO is in progress it is finished first; the 73 handling
+    // then returns to CQ.
+    showStatusMessage (tr ("Auto CQ on - keep watching the station"));
+  }
+  check_button_color ();
+}
+
+void MainWindow::on_cbAutoCall_toggled (bool b)
+{
+  m_autoCallTarget.clear ();
+  m_autoCallBestLine.clear ();
+  m_autoCallBestSnr = -99;
+  m_autoCallTries = 0;
+  if (b) {
+    if (!auto_ops_mode_ok ()) {
+      ui->cbAutoCall->setChecked (false);
+      showStatusMessage (tr ("Auto Call needs FT8, FT4 or Q65 and no Fox/Hound mode"));
+      return;
+    }
+    if (ui->cbAutoCQ->isChecked ()) ui->cbAutoCQ->setChecked (false);
+    if (!ui->cbAutoSeq->isChecked ()) ui->cbAutoSeq->setChecked (true);
+    if (m_auto && CALLING == m_QSOProgress) {
+      // stop calling CQ, Auto Call decides when to transmit
+      bool const prev = m_autoInternalTxChange;
+      m_autoInternalTxChange = true;
+      auto_tx_mode (false);
+      m_autoInternalTxChange = prev;
+    }
+    showStatusMessage (tr ("Auto Call on - keep watching the station"));
+  }
+  check_button_color ();
+}
+
+void MainWindow::on_pbAutoCallClearSkip_clicked ()
+{
+  auto const n = m_autoCallSkip.size ();
+  m_autoCallSkip.clear ();
+  showStatusMessage (tr ("Auto Call skip list cleared (%1 stations)").arg (n));
+}
+
+void MainWindow::auto_call_drop_target (bool skip, QString const& reason)
+{
+  if (m_autoCallTarget.isEmpty ()) return;
+  if (skip) m_autoCallSkip.insert (Radio::base_callsign (m_autoCallTarget));
+  m_autoCallTarget.clear ();
+  m_autoCallTries = 0;
+  if (!reason.isEmpty ()) showStatusMessage (reason);
+}
+
+void MainWindow::auto_call_qso_finished ()
+{
+  if (m_autoCallTarget.isEmpty ()) return;
+  m_autoCallWorked.insert (Radio::base_callsign (m_autoCallTarget));
+  auto const call = m_autoCallTarget;
+  m_autoCallTarget.clear ();
+  m_autoCallTries = 0;
+  showStatusMessage (tr ("Auto Call: QSO with %1 finished").arg (call));
+}
+
+// Called for every decode of a cycle; remembers the best CQ to call.
+void MainWindow::auto_ops_consider_cq (DecodedText const& decoded, bool filtered_decode, bool ignored_decode)
+{
+  if (!ui->cbAutoCall->isChecked () || m_diskData || !auto_ops_mode_ok ()) return;
+  if (filtered_decode || ignored_decode || decoded.isLowConfidence ()) return;
+  if (decoded.messageWords ().value (0).startsWith ("DE ")) return;
+
+  auto const call = decoded.CQersCall ();
+  if (call.isEmpty () || !Radio::is_complete_cb_callsign (call)) return;
+  auto const base = Radio::base_callsign (call);
+  if (base == m_baseCall || call == m_config.my_callsign ()) return;
+  if (m_autoCallSkip.contains (base) || m_autoCallWorked.contains (base)) return;
+  if (ignoreList.contains (call + ",") || ignoreList.contains (base + ",")) return;
+
+  QString de_call;
+  QString de_grid;
+  decoded.deCallAndGrid (de_call, de_grid);
+  bool callB4onBand {false};
+  bool countryB4onBand;
+  bool gridB4onBand;
+  bool continentB4onBand;
+  bool CQZoneB4onBand;
+  bool ITUZoneB4onBand;
+  auto const& looked_up = m_logBook.countries ()->lookup (call);
+  m_logBook.match (call, m_mode, de_grid, looked_up, callB4onBand, countryB4onBand, gridB4onBand,
+                   continentB4onBand, CQZoneB4onBand, ITUZoneB4onBand, m_currentBand);
+  if (callB4onBand) return;
+
+  auto const snr = decoded.snr ();
+  if (m_autoCallBestLine.isEmpty () || snr > m_autoCallBestSnr) {
+    m_autoCallBestLine = decoded.string ();
+    m_autoCallBestSnr = snr;
+  }
+}
+
+// Called once at the end of every decode cycle.
+void MainWindow::auto_ops_decode_cycle_done ()
+{
+  QString const best_line = m_autoCallBestLine;
+  m_autoCallBestLine.clear ();
+  m_autoCallBestSnr = -99;
+
+  if (!ui->cbAutoCQ->isChecked () && !ui->cbAutoCall->isChecked ()) return;
+  if (m_diskData) return;
+  if (!auto_ops_mode_ok ()) {
+    auto_ops_stop_all (tr ("Auto CQ / Auto Call stopped: mode not supported"));
+    return;
+  }
+  if (!ui->cbAutoCall->isChecked ()) return;
+
+  // Supervise the station we are calling
+  if (!m_autoCallTarget.isEmpty ()) {
+    if (!m_auto) {
+      // Tx was stopped by the program, e.g. the station answered someone else
+      auto_call_drop_target (false, tr ("Auto Call: %1 released").arg (m_autoCallTarget));
+    } else if (m_QSOProgress == m_autoCallStartProgress) {
+      int const completed_calls = m_autoCallTries - (m_transmitting ? 1 : 0);
+      if (completed_calls >= ui->sbAutoCallTries->value ()) {
+        auto const call = m_autoCallTarget;
+        auto_call_drop_target (true, tr ("Auto Call: no answer from %1, skipped").arg (call));
+        halt_tx_internal ();       // also stops an extra call already on the air
+      }
+    }
+    return;                        // pick a new station in the next cycle
+  }
+
+  // Pick the next station
+  if (best_line.isEmpty () || m_auto || m_transmitting || m_tune) return;
+  DecodedText const decoded {best_line};
+  auto const call = decoded.CQersCall ();
+  if (call.isEmpty ()) return;
+
+  bool const prev = m_autoInternalTxChange;
+  m_autoInternalTxChange = true;
+  m_bDoubleClicked = true;
+  processMessage (decoded);
+  if (Radio::base_callsign (ui->dxCallEntry->text ().trimmed ()) != Radio::base_callsign (call)) {
+    // processMessage did not accept the CQ (e.g. wrong period setup)
+    m_autoInternalTxChange = prev;
+    m_autoCallSkip.insert (Radio::base_callsign (call));
+    return;
+  }
+  m_autoCallTarget = call;
+  m_autoCallTries = 0;
+  m_autoCallStartProgress = m_QSOProgress;
+  tx_watchdog (false);
+  auto_tx_mode (true);
+  m_autoInternalTxChange = prev;
+  showStatusMessage (tr ("Auto Call: calling %1 (%2 dB)").arg (call).arg (decoded.snr ()));
 }
 
 void MainWindow::on_measure_check_box_stateChanged (int state)

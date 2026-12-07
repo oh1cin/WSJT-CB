@@ -49,6 +49,8 @@ public:
   bool has_complete_cb_peer(DecodedText const&) const;
   void auto_sequence(DecodedText const&, unsigned, unsigned);
   void processMessage(DecodedText const& message) { ++accepted; accepted_message = message.string(); }
+  // Auto Call keeps running when AutoSeq halts Tx to avoid QRM
+  void halt_tx_internal() { ui->stopTxButton->click(); }
 };
 #include "cb_autoseq_methods.inc"
 

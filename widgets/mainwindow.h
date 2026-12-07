@@ -402,6 +402,9 @@ private slots:
   void on_cbMenus_toggled(bool b);
   void on_cbCQonly_toggled(bool b);
   void on_cbAutoSeq_toggled(bool b);
+  void on_cbAutoCQ_toggled(bool b);
+  void on_cbAutoCall_toggled(bool b);
+  void on_pbAutoCallClearSkip_clicked();
   void networkError (QString const&);
   void on_ClrAvgButton_clicked();
   void on_actionWSPR_triggered();
@@ -495,6 +498,16 @@ private:
   void writeAllTxt(QString message);
   void auto_sequence (DecodedText const& message, unsigned start_tolerance, unsigned stop_tolerance);
   bool has_complete_cb_peer (DecodedText const& message) const;
+
+  // WSJT-Z style automation (Auto CQ / Auto Call)
+  void auto_ops_consider_cq (DecodedText const& decoded, bool filtered_decode, bool ignored_decode);
+  void auto_ops_decode_cycle_done ();
+  void auto_call_drop_target (bool skip, QString const& reason);
+  void auto_call_qso_finished ();
+  void auto_cq_back_to_cq (QString const& reason);
+  void auto_ops_stop_all (QString const& reason);
+  bool auto_ops_mode_ok () const;
+  void halt_tx_internal ();
   void trim_view (bool b);
   void foxTest();
   void setColorHighlighting();
@@ -817,6 +830,16 @@ private:
   QString m_baseCall;
   QString m_hisCall;
   QString m_hisGrid;
+
+  // WSJT-Z style automation state
+  QString m_autoCallTarget;          // station Auto Call is working on
+  QString m_autoCallBestLine;        // best CQ decode of the current cycle
+  int m_autoCallBestSnr {-99};
+  int m_autoCallTries {0};           // Tx periods sent to m_autoCallTarget
+  int m_autoCallStartProgress {0};   // m_QSOProgress right after the call was set up
+  QSet<QString> m_autoCallSkip;      // no answer / watchdog this session
+  QSet<QString> m_autoCallWorked;    // worked this session by Auto Call
+  bool m_autoInternalTxChange {false}; // true while automation itself changes Tx state
   QString m_appDir;
   QString m_cqStr;
   QString m_palette;
